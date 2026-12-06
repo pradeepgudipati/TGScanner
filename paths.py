@@ -26,6 +26,8 @@ OPENAI_MODEL=gpt-4o-mini
 OPENAI_API_KEY=
 # For a local server (Ollama, LM Studio, vLLM, ...) set a base URL and leave the key blank:
 # OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+# Seconds allowed for the pre-scan AI connectivity probe (default 60):
+# OPENAI_CONNECTIVITY_TIMEOUT=60
 
 # Only consider magazine channel posts from the last N days
 MAGAZINE_MAX_AGE_DAYS=90

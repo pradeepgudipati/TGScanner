@@ -90,8 +90,7 @@ def run_worker(worker: str, argv: list[str]) -> int:
 
         import find_magazine
 
-        asyncio.run(find_magazine.main(argv))
-        return 0
+        return int(asyncio.run(find_magazine.main(argv)) or 0)
     print(f"Unknown worker: {worker}", file=sys.stderr)
     return 2
 
@@ -554,8 +553,8 @@ class TOIFinderGUI:
         )
         thread.start()
 
-    def _run_single_attempt(self, generation: int, cmd, work_dir) -> bool:
-        """Run one worker subprocess. Returns True when file(s) were found."""
+    def _run_single_attempt(self, generation: int, cmd, work_dir) -> tuple[bool, int]:
+        """Run one worker subprocess. Returns (found, worker exit code)."""
         process = None
         found = False
         try:
@@ -578,7 +577,7 @@ class TOIFinderGUI:
             with self._search_lock:
                 if generation != self._search_generation or self.stop_search_flag:
                     terminate_process_tree(process)
-                    return False
+                    return False, 0
                 self.process = process
 
             self.root.after(0, lambda: self.stop_btn.configure(state="normal"))
@@ -588,13 +587,13 @@ class TOIFinderGUI:
                 if self.stop_search_flag or generation != self._search_generation:
                     terminate_process_tree(process)
                     self.root.after(0, self.append_output, "Search stopped by user.")
-                    return False
+                    return False, 0
                 if "[MATCH]" in line:
                     found = True
                 self.root.after(0, self.append_output, line)
 
             process.wait()
-            return found
+            return found, process.returncode or 0
         finally:
             if process is not None and process.poll() is None:
                 terminate_process_tree(process)
@@ -659,7 +658,7 @@ class TOIFinderGUI:
                     },
                 )
 
-                found = self._run_single_attempt(generation, cmd, work_dir)
+                found, returncode = self._run_single_attempt(generation, cmd, work_dir)
 
                 if self.stop_search_flag or generation != self._search_generation:
                     break
@@ -670,6 +669,22 @@ class TOIFinderGUI:
                     )
                     self.play_alert_sound()
                     self.root.after(0, self._notify_found)
+                    break
+
+                if returncode:
+                    # The worker failed (bad AI config, server down, ...) rather
+                    # than simply finding nothing; surface it and stop looping.
+                    self.root.after(
+                        0,
+                        self.append_output,
+                        f"✗ Search failed (worker exit code {returncode}) — "
+                        "see the messages above.",
+                    )
+                    self.root.after(
+                        0,
+                        self.status_label.configure,
+                        text="✗ Search failed — see output",
+                    )
                     break
 
                 # No match in this attempt.

@@ -155,6 +155,28 @@ picks up the repo `.env`:
 .\launch_toi_gui.bat
 ```
 
+### Search stops at "Checking AI connectivity before Telegram scan..."
+
+Before touching Telegram, Magazine search sends one tiny request to your
+OpenAI-compatible server. That probe is capped by `OPENAI_CONNECTIVITY_TIMEOUT`
+(default `60` seconds) and does **not** retry, so an unavailable backend now
+fails with an actionable message and the status bar shows *✗ Search failed*
+instead of the app appearing frozen.
+
+Typical causes:
+
+* **HTTP 503** — the server cannot load the selected model (backend down, model
+  not pulled, or not enough VRAM). Check `GET <OPENAI_BASE_URL>/models`: entries
+  advertise `backend` and `min_vram_gb`. For example `qwen3.8-27b-fp8` needs a
+  vLLM backend with ~31 GB VRAM, while `gemma-4-12b-it-qat` runs on llama.cpp
+  with ~12 GB.
+* **Cold starts** — large local models can take 20–30 s for the first token.
+  Raise the limit if your first request is normally slower:
+  ```env
+  OPENAI_CONNECTIVITY_TIMEOUT=120
+  ```
+* **Wrong `OPENAI_MODEL` id** — it must match an `id` returned by `/models`.
+
 ## How to use Magazine Search
 1. Type keywords (e.g., 'National Geographic' or 'finance') in the **Keywords / AI Query** field.
 2. The search mode will automatically switch to **Magazine Search**.

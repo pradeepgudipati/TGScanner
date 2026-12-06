@@ -78,6 +78,10 @@ SESSION_NAME = str(paths.session_base())
 OUTPUT_DIR = paths.outputs_dir()
 CACHE_DIR = paths.cache_dir()
 MAX_LLM_RETRIES = 5
+# Upper bound for the pre-scan AI probe. Without it the OpenAI SDK waits 600s
+# per attempt and retries twice, which makes an unavailable backend look like a
+# frozen app.
+DEFAULT_CONNECTIVITY_TIMEOUT = 60.0
 DEFAULT_BATCH_DELAY = 40
 # Local models typically have 4k–16k context; reserved max_tokens counts against it.
 DEFAULT_BATCH_SIZE = 50
@@ -189,6 +193,24 @@ def resolve_max_age_days(cli_value: Optional[int] = None) -> int:
     if raw.isdigit():
         return max(0, int(raw))
     return DEFAULT_MAX_AGE_DAYS
+
+
+def resolve_connectivity_timeout() -> float:
+    """Seconds allowed for the pre-scan AI connectivity probe."""
+    raw = (os.getenv("OPENAI_CONNECTIVITY_TIMEOUT") or "").strip()
+    if not raw:
+        return DEFAULT_CONNECTIVITY_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring OPENAI_CONNECTIVITY_TIMEOUT=%r (expected seconds).", raw
+        )
+        return DEFAULT_CONNECTIVITY_TIMEOUT
+    if value <= 0:
+        logger.warning("Ignoring OPENAI_CONNECTIVITY_TIMEOUT=%r (must be > 0).", raw)
+        return DEFAULT_CONNECTIVITY_TIMEOUT
+    return value
 
 
 def is_message_recent(msg_date: Optional[datetime], cutoff: datetime) -> bool:
@@ -340,25 +362,53 @@ class MagazineSearcher:
         return list(deduped.values())
 
     async def validate_ai_connectivity(self) -> None:
-        """Fail fast on AI config/connectivity before Telegram scanning starts."""
+        """Fail fast on AI config/connectivity before Telegram scanning starts.
+
+        The probe is bounded by ``OPENAI_CONNECTIVITY_TIMEOUT`` seconds and runs
+        without the SDK's built-in retries, so an unavailable backend reports an
+        error instead of leaving the app waiting for minutes.
+        """
         if self.keyword_only:
             return
         if not self.openai_client or not self.openai_model:
             raise RuntimeError("AI client/model is not configured for magazine search.")
 
-        logger.info("Checking AI connectivity before Telegram scan...")
+        timeout = resolve_connectivity_timeout()
+        logger.info(
+            "Checking AI connectivity before Telegram scan (model=%s, timeout=%.0fs)...",
+            self.openai_model,
+            timeout,
+        )
+
+        client = self.openai_client
+        with_options = getattr(client, "with_options", None)
+        if callable(with_options):
+            client = with_options(timeout=timeout, max_retries=0)
+
+        started = time.monotonic()
         try:
-            await self.openai_client.chat.completions.create(
+            await client.chat.completions.create(
                 model=self.openai_model,
                 messages=[{"role": "user", "content": "Reply with OK."}],
                 max_tokens=4,
             )
         except Exception as e:
+            elapsed = time.monotonic() - started
+            logger.error(
+                "AI connectivity check failed after %.1fs (model=%s): %s",
+                elapsed,
+                self.openai_model,
+                e,
+            )
             raise RuntimeError(
-                "OpenAI connectivity check failed before Telegram scan. "
-                "Verify OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY and server availability."
+                f"AI connectivity check failed after {elapsed:.0f}s for model "
+                f"{self.openai_model!r}. Verify OPENAI_BASE_URL / OPENAI_MODEL / "
+                "OPENAI_API_KEY and server availability (an HTTP 503 usually means "
+                "the server cannot load that model)."
             ) from e
-        logger.info("AI connectivity check passed.")
+        logger.info(
+            "AI connectivity check passed in %.1fs.", time.monotonic() - started
+        )
 
     def _extract_candidate(
         self,
@@ -946,7 +996,7 @@ def save_outputs(
             f.write("\n---\n")
 
 
-async def main(argv=None):
+async def main(argv=None) -> int:
     paths.load_env()
 
     parser = argparse.ArgumentParser(
@@ -1003,7 +1053,7 @@ async def main(argv=None):
 
     if not api_id or not api_hash:
         logger.error("Missing TG_API_ID or TG_API_HASH in .env")
-        return
+        return 1
 
     openai_client = None
     openai_model = None
@@ -1014,7 +1064,7 @@ async def main(argv=None):
             openai_model = compat.model
         except OpenAICompatConfigError as e:
             logger.error("%s", e)
-            return
+            return 1
 
     max_age_days = resolve_max_age_days(args.max_age_days)
     logger.info("Using magazine max age of %s days.", max_age_days)
@@ -1039,9 +1089,15 @@ async def main(argv=None):
         results = await searcher.evaluate_candidates(candidates, args.keywords)
         save_outputs(results, args.keywords, args.search_field)
         logger.info("Done! Results saved to %s", OUTPUT_DIR)
+        return 0
+    except Exception as e:
+        # A single actionable line keeps the GUI output readable; the full
+        # traceback stays available in the log file for debugging.
+        logger.exception("%s", e)
+        return 1
     finally:
         await searcher.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))
