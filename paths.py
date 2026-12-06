@@ -1,8 +1,9 @@
 """Filesystem locations for source checkout and PyInstaller builds.
 
-By default, writable app state lives next to the running code:
+By default, writable app state lives in:
 - source checkout: repo root
-- frozen app: executable directory (for example dist/TelegramTOI/)
+- frozen app: per-user config directory (%APPDATA%/TelegramTOI, ~/Library/
+  Application Support/TelegramTOI, ${XDG_CONFIG_HOME:-~/.config}/TelegramTOI)
 
 Set ``TELEGRAMTOI_HOME`` to force a specific directory in either mode.
 """
@@ -136,24 +137,52 @@ def set_env_values(values: dict[str, str]) -> Path:
     return target
 
 
+def env_fallbacks() -> list[Path]:
+    """Extra ``.env`` files merged in after :func:`env_file` (missing keys only)."""
+    fallbacks: list[Path] = []
+    if is_frozen():
+        # Portable installs kept their ``.env`` next to the executable.
+        portable = config_dir() / ".env"
+        if portable != env_file():
+            fallbacks.append(portable)
+    bundled = bundle_dir() / ".env"
+    if bundled != env_file() and bundled not in fallbacks:
+        fallbacks.append(bundled)
+    return fallbacks
+
+
 def load_env() -> Path:
-    """Load env values with precedence: user .env, bundled .env, bundled .env.sample."""
+    """Load configuration, preferring the writable install ``.env``.
+
+    The install ``.env`` (:func:`env_file`) is authoritative: it is loaded with
+    ``override=True`` so edits take effect on the next launch even if the parent
+    process still has stale values exported. Missing keys are then topped up from
+    a portable ``.env`` next to the executable (frozen builds only) and from the
+    ``.env`` bundled into the app; a bundled ``.env.sample`` is used when no
+    ``.env`` exists at all.
+    """
     from dotenv import load_dotenv
+
+    loaded: Path | None = None
 
     target = env_file()
     if target.exists():
-        load_dotenv(target)
-        return target
+        load_dotenv(target, override=True)
+        loaded = target
 
-    bundled = bundle_dir() / ".env"
-    if bundled.exists():
-        load_dotenv(bundled)
-        return bundled
+    for fallback in env_fallbacks():
+        if fallback.exists():
+            load_dotenv(fallback, override=False)
+            if loaded is None:
+                loaded = fallback
 
-    sample = bundle_dir() / ".env.sample"
-    if sample.exists():
-        load_dotenv(sample)
-        return sample
+    if loaded is None:
+        sample = bundle_dir() / ".env.sample"
+        if sample.exists():
+            load_dotenv(sample, override=False)
+            loaded = sample
+        else:
+            load_dotenv(override=False)
+            loaded = target
 
-    load_dotenv()
-    return target
+    return loaded

@@ -18,6 +18,9 @@ import os
 import re
 import sqlite3
 import sys
+import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -81,7 +84,93 @@ DEFAULT_BATCH_SIZE = 50
 DEFAULT_MAX_AGE_DAYS = 90  # ~3 months; skip older channel posts
 TOKENS_PER_DECISION = 48
 MAX_COMPLETION_TOKENS_CAP = 4096
-CAPTION_PROMPT_CHARS = 80
+CAPTION_PROMPT_CHARS = 320
+PUBLICATION_CACHE_TTL = 30 * 24 * 60 * 60
+PUBLICATION_NEGATIVE_CACHE_TTL = 24 * 60 * 60
+DDG_API_URL = "https://api.duckduckgo.com/"
+
+
+def publication_lookup_name(filename: str) -> str:
+    """Remove common issue/date suffixes to get a publication title for lookup."""
+    title = Path(filename).stem.replace("_", " ").replace("-", " ")
+    title = re.sub(
+        r"\b(?:issue|vol(?:ume)?|no\.?)\s*[\w-]+.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(
+        r"\b\d{1,2}[‹/.-]\d{1,2}[‹/.-](?:19|20)\d{2}.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(r"\b(?:19|20)\d{2}\b.*$", "", title)
+    return re.sub(r"[\W_]+$", "", title, flags=re.UNICODE).strip()
+
+
+def _publication_lookup_query(filename: str) -> str:
+    title = publication_lookup_name(filename)
+    if not title:
+        raise ValueError(f"Unable to determine publication title from {filename!r}")
+    return title
+
+
+def fetch_duckduckgo_publication_info(title: str) -> dict[str, Any]:
+    """Query DuckDuckGo's public instant-answer API for publication metadata."""
+    params = urllib.parse.urlencode(
+        {
+            "q": title,
+            "format": "json",
+            "no_html": "1",
+            "skip_disambig": "1",
+        }
+    )
+    request = urllib.request.Request(
+        f"{DDG_API_URL}?{params}",
+        headers={"User-Agent": "TelegramTOI/1.0 (magazine publication verification)"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    infobox = payload.get("Infobox")
+    infobox_items = infobox.get("content", []) if isinstance(infobox, dict) else []
+    details = [
+        f"{item.get('label')}: {item.get('value')}"
+        for item in infobox_items
+        if isinstance(item, dict)
+        and item.get("label")
+        and item.get("value")
+        and str(item.get("label")).lower()
+        in {"type", "categories", "format", "frequency"}
+    ]
+    return {
+        "heading": str(payload.get("Heading") or ""),
+        "entity": str(payload.get("Entity") or ""),
+        "abstract": str(payload.get("AbstractText") or payload.get("Abstract") or ""),
+        "source": str(payload.get("AbstractSource") or ""),
+        "details": details,
+    }
+
+
+def publication_type(info: dict[str, Any]) -> str:
+    """Return a type only when the online description explicitly identifies it."""
+    evidence = " ".join(
+        [str(info.get("entity", "")), " ".join(str(i) for i in info.get("details", []))]
+    ).casefold()
+    if re.search(r"\b(newspaper|daily paper|news daily)\b", evidence):
+        return "newspaper"
+    if re.search(r"\b(magazine|periodical)\b", evidence):
+        return "magazine"
+    return "unknown"
+
+
+def _search_text(candidate: dict[str, Any], search_field: str) -> str:
+    if search_field == "name":
+        return str(candidate.get("filename") or "")
+    if search_field == "content":
+        return str(candidate.get("caption") or "")
+    raise ValueError(f"Unsupported magazine search field: {search_field}")
 
 
 def message_cutoff(max_age_days: int, *, now: Optional[datetime] = None) -> datetime:
@@ -145,6 +234,7 @@ class MagazineSearcher:
         batch_size: int = DEFAULT_BATCH_SIZE,
         batch_delay: float = DEFAULT_BATCH_DELAY,
         keyword_only: bool = False,
+        search_field: str = "name",
         cache_enabled: bool = True,
         openai_client=None,
         openai_model: Optional[str] = None,
@@ -154,11 +244,15 @@ class MagazineSearcher:
         self.batch_size = batch_size
         self.batch_delay = batch_delay
         self.keyword_only = keyword_only
+        if search_field not in {"name", "content"}:
+            raise ValueError(f"Unsupported magazine search field: {search_field}")
+        self.search_field = search_field
         self.cache_enabled = cache_enabled
         self.client = TelegramClient(SESSION_NAME, api_id, api_hash)
 
         self.openai_client = openai_client
         self.openai_model = openai_model
+        self._publication_cache: dict[str, dict[str, Any]] = {}
 
         if not keyword_only and (self.openai_client is None or not self.openai_model):
             compat = load_openai_compat()
@@ -350,23 +444,43 @@ class MagazineSearcher:
     def _keyword_only_filter(
         self, candidates: List[Dict[str, Any]], user_keywords: str
     ) -> List[Dict[str, Any]]:
-        """Filter candidates by keyword in filename or caption (case-insensitive)."""
-        keywords_lower = user_keywords.lower().strip()
-        if not keywords_lower:
+        """Filter candidates by all query terms in the selected metadata field."""
+        keywords = re.findall(r"[^\W_]+", user_keywords.casefold())
+        if not keywords:
             return []
-        parts = [p.strip() for p in keywords_lower.split() if p]
         results = []
         for c in candidates:
-            text = f"{c.get('filename', '')} {c.get('caption', '')}".lower()
-            if any(p in text for p in parts):
+            text = re.findall(r"[^\W_]+", _search_text(c, self.search_field).casefold())
+            if all(term in text for term in keywords):
                 c["ai_decision"] = {
                     "decision": "RELEVANT",
                     "confidence": 0.8,
-                    "reasons": ["Keyword match in filename/caption"],
+                    "reasons": [
+                        f"All query terms matched in the selected {self.search_field} field"
+                    ],
                 }
                 results.append(c)
                 self._log_match(c)
         return results
+
+    def _decision_cache_path(
+        self, candidate: dict[str, Any], user_keywords: str
+    ) -> Path:
+        cache_key = hashlib.sha256(
+            (
+                f"{user_keywords}:{self.search_field}:"
+                f"{candidate['filename']}:{candidate['size']}"
+            ).encode()
+        ).hexdigest()
+        return CACHE_DIR / f"{cache_key}.json"
+
+    def _cache_decision(self, candidate: dict[str, Any], user_keywords: str) -> None:
+        if not self.cache_enabled:
+            return
+        cache_path = self._decision_cache_path(candidate, user_keywords)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as cache_file:
+            json.dump(candidate["ai_decision"], cache_file)
 
     async def evaluate_candidates(
         self, candidates: List[Dict[str, Any]], user_keywords: str
@@ -377,15 +491,15 @@ class MagazineSearcher:
         results = []
         to_evaluate = []
         for c in candidates:
-            cache_key = hashlib.sha256(
-                f"{user_keywords}:{c['filename']}:{c['size']}".encode()
-            ).hexdigest()
-            cache_path = CACHE_DIR / f"{cache_key}.json"
+            if not _search_text(c, self.search_field).strip():
+                continue
+            cache_path = self._decision_cache_path(c, user_keywords)
             if self.cache_enabled and cache_path.exists():
                 try:
                     with open(cache_path, "r", encoding="utf-8") as f:
                         c["ai_decision"] = json.load(f)
                         if c["ai_decision"].get("decision") == "RELEVANT":
+                            c["publication_type"] = "magazine"
                             results.append(c)
                             self._log_match(c)
                 except (FileNotFoundError, json.JSONDecodeError):
@@ -401,29 +515,136 @@ class MagazineSearcher:
             metadata_list = [
                 {
                     "id": idx,
-                    "filename": c["filename"],
-                    "caption": (c.get("caption") or "")[:CAPTION_PROMPT_CHARS],
+                    "search_text": _search_text(c, self.search_field)[
+                        :CAPTION_PROMPT_CHARS
+                    ],
                 }
                 for idx, c in enumerate(batch)
             ]
-            decisions = await self._call_llm_batch(metadata_list, user_keywords)
+            decisions = await self._call_llm_batch(
+                metadata_list, user_keywords, self.search_field
+            )
+            shortlisted = []
             for idx, c in enumerate(batch):
                 decision = decisions.get(str(idx), {"decision": "NOT_RELEVANT"})
                 c["ai_decision"] = decision
-                if self.cache_enabled:
-                    cache_key = hashlib.sha256(
-                        f"{user_keywords}:{c['filename']}:{c['size']}".encode()
-                    ).hexdigest()
-                    cache_path = CACHE_DIR / f"{cache_key}.json"
-                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(cache_path, "w", encoding="utf-8") as f:
-                        json.dump(decision, f)
                 if decision.get("decision") == "RELEVANT":
-                    results.append(c)
-                    self._log_match(c)
+                    shortlisted.append((idx, c))
+                else:
+                    self._cache_decision(c, user_keywords)
+
+            if shortlisted:
+                verification_items = []
+                for idx, candidate in shortlisted:
+                    info = await self._get_publication_info(candidate["filename"])
+                    candidate["publication_info"] = info
+                    candidate["publication_type"] = publication_type(info)
+                    if candidate["publication_type"] != "magazine":
+                        reason = (
+                            "DuckDuckGo identifies the publication as a newspaper"
+                            if candidate["publication_type"] == "newspaper"
+                            else "DuckDuckGo could not verify this publication as a magazine"
+                        )
+                        candidate["ai_decision"] = {
+                            "decision": "NOT_RELEVANT",
+                            "confidence": 1.0,
+                            "reasons": [reason],
+                        }
+                        logger.info(
+                            "[FILTERED] %s | Publication type: %s | %s",
+                            candidate["filename"],
+                            candidate["publication_type"],
+                            reason,
+                        )
+                        self._cache_decision(candidate, user_keywords)
+                        continue
+                    verification_items.append(
+                        {
+                            "id": idx,
+                            "publication": publication_lookup_name(
+                                candidate["filename"]
+                            ),
+                            "search_text": _search_text(candidate, self.search_field)[
+                                :CAPTION_PROMPT_CHARS
+                            ],
+                            "online_evidence": info,
+                        }
+                    )
+
+                verified = (
+                    await self._call_llm_batch(
+                        verification_items,
+                        user_keywords,
+                        self.search_field,
+                        verify_publication=True,
+                    )
+                    if verification_items
+                    else {}
+                )
+                for idx, candidate in shortlisted:
+                    if candidate["publication_type"] != "magazine":
+                        continue
+                    decision = verified.get(str(idx))
+                    if decision and decision.get("decision") == "RELEVANT":
+                        candidate["ai_decision"] = decision
+                        results.append(candidate)
+                        self._log_match(candidate)
+                    else:
+                        candidate["ai_decision"] = decision or {
+                            "decision": "NOT_RELEVANT",
+                            "confidence": 0.0,
+                            "reasons": [
+                                "Publication type or keyword relevance was not verified online"
+                            ],
+                        }
+                    self._cache_decision(candidate, user_keywords)
             if self.batch_delay > 0 and i + self.batch_size < len(to_evaluate):
                 await asyncio.sleep(self.batch_delay)
         return results
+
+    async def _get_publication_info(self, filename: str) -> dict[str, Any]:
+        title = _publication_lookup_query(filename)
+        key = title.casefold()
+        if key in self._publication_cache:
+            return self._publication_cache[key]
+
+        cache_path = CACHE_DIR / (
+            "publication_" + hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json"
+        )
+        if self.cache_enabled and cache_path.exists():
+            try:
+                cache_text = await asyncio.to_thread(
+                    cache_path.read_text, encoding="utf-8"
+                )
+                cached = json.loads(cache_text)
+                if isinstance(cached, dict):
+                    timestamp = float(cached.get("timestamp", 0))
+                    info = cached.get("info")
+                    ttl = (
+                        PUBLICATION_CACHE_TTL
+                        if isinstance(info, dict)
+                        and publication_type(info) != "unknown"
+                        else PUBLICATION_NEGATIVE_CACHE_TTL
+                    )
+                    if (
+                        time.time() - timestamp < ttl
+                        and isinstance(info, dict)
+                    ):
+                        self._publication_cache[key] = info
+                        return info
+            except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
+                logger.warning("Ignoring invalid publication cache for %s.", title)
+
+        await asyncio.sleep(0.25)
+        info = await asyncio.to_thread(fetch_duckduckgo_publication_info, title)
+        self._publication_cache[key] = info
+        if self.cache_enabled:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_content = json.dumps({"timestamp": time.time(), "info": info})
+            await asyncio.to_thread(
+                cache_path.write_text, cache_content, encoding="utf-8"
+            )
+        return info
 
     def _log_match(self, c: Dict[str, Any]):
         size_mb = c["size"] / (1024 * 1024)
@@ -431,10 +652,35 @@ class MagazineSearcher:
             f"[MATCH] {c['filename']} | Channel: {c['channel_name']} | Size: {size_mb:.2f} MB | msg_id: {c['msg_id']} | Link: {c['link']}"
         )
 
-    def _build_eval_prompt(self, items: List[Dict[str, Any]], keywords: str) -> str:
+    def _build_eval_prompt(
+        self,
+        items: List[Dict[str, Any]],
+        keywords: str,
+        search_field: str = "name",
+        verify_publication: bool = False,
+    ) -> str:
         # Compact payload + no free-text "reasons" — local models often emit
         # unescaped quotes there ("Expecting ',' delimiter").
+        if verify_publication:
+            criteria = (
+                "The online evidence must support both that the named publication is "
+                "a magazine and that its subject matter matches the keywords. Reject "
+                "newspapers, and reject evidence that does not establish a magazine "
+                "or a subject match."
+            )
+        else:
+            field_name = (
+                "magazine filename/name"
+                if search_field == "name"
+                else "Telegram post caption/content"
+            )
+            criteria = (
+                f"Judge keyword relevance only from the selected {field_name} field "
+                "in each item. Require a meaningful match to the query as a whole; "
+                "do not accept an item because of one generic or incidental word."
+            )
         return f"""Evaluate magazine relevance for keywords: {json.dumps(keywords)}.
+{criteria}
 
 Items: {json.dumps(items, ensure_ascii=False, separators=(",", ":"))}
 
@@ -443,7 +689,12 @@ Return ONLY a JSON object. Keys are item id strings. Each value is:
 No markdown. No extra keys. No trailing commas."""
 
     async def _call_llm_batch(
-        self, items: List[Dict[str, Any]], keywords: str
+        self,
+        items: List[Dict[str, Any]],
+        keywords: str,
+        search_field: str = "name",
+        *,
+        verify_publication: bool = False,
     ) -> Dict[str, Any]:
         """Call OpenAI-compatible chat Completions for a batch."""
         if not self.openai_client or not self.openai_model:
@@ -451,7 +702,9 @@ No markdown. No extra keys. No trailing commas."""
         if not items:
             return {}
 
-        prompt = self._build_eval_prompt(items, keywords)
+        prompt = self._build_eval_prompt(
+            items, keywords, search_field, verify_publication
+        )
         messages: List[Dict[str, str]] = [{"role": "user", "content": prompt}]
         use_json_object = True
         last_text = ""
@@ -548,8 +801,18 @@ No markdown. No extra keys. No trailing commas."""
                 mid,
                 len(items) - mid,
             )
-            left = await self._call_llm_batch(items[:mid], keywords)
-            right = await self._call_llm_batch(items[mid:], keywords)
+            left = await self._call_llm_batch(
+                items[:mid],
+                keywords,
+                search_field,
+                verify_publication=verify_publication,
+            )
+            right = await self._call_llm_batch(
+                items[mid:],
+                keywords,
+                search_field,
+                verify_publication=verify_publication,
+            )
             merged = dict(left)
             merged.update(right)
             return merged
@@ -636,7 +899,9 @@ No markdown. No extra keys. No trailing commas."""
         return out
 
 
-def save_outputs(results: List[Dict[str, Any]], keywords: str):
+def save_outputs(
+    results: List[Dict[str, Any]], keywords: str, search_field: str = "name"
+):
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_path = OUTPUT_DIR / f"find_magazine_{timestamp}.json"
     md_path = OUTPUT_DIR / f"find_magazine_{timestamp}.md"
@@ -646,6 +911,7 @@ def save_outputs(results: List[Dict[str, Any]], keywords: str):
         json.dump(
             {
                 "keywords": keywords,
+                "search_field": search_field,
                 "timestamp": timestamp,
                 "total_matches": len(results),
                 "results": [
@@ -659,6 +925,7 @@ def save_outputs(results: List[Dict[str, Any]], keywords: str):
     # Save Markdown
     with open(md_path, "w") as f:
         f.write(f"# Magazine Search Results: {keywords}\n")
+        f.write(f"Search field: {search_field}\n")
         f.write(f"Generated at: {timestamp}\n\n")
         f.write(f"Total Matches: {len(results)}\n\n")
         for i, r in enumerate(results, 1):
@@ -666,6 +933,10 @@ def save_outputs(results: List[Dict[str, Any]], keywords: str):
             f.write(f"- **Channel**: {r['channel_name']}\n")
             f.write(f"- **Size**: {r['size'] / (1024*1024):.2f} MB\n")
             f.write(f"- **Link**: [Open in Telegram]({r['link']})\n")
+            if r.get("publication_type"):
+                f.write(
+                    f"- **Publication type**: {r['publication_type'].title()} (DuckDuckGo)\n"
+                )
             f.write(
                 f"- **Decision**: {r['ai_decision'].get('decision')} (Conf: {r['ai_decision'].get('confidence')})\n"
             )
@@ -702,7 +973,13 @@ async def main(argv=None):
     parser.add_argument(
         "--keyword-only",
         action="store_true",
-        help="Filter by keyword in filename/caption only (no API calls)",
+        help="Filter by all query terms in the selected field only (no API calls)",
+    )
+    parser.add_argument(
+        "--search-field",
+        choices=("name", "content"),
+        default="name",
+        help="Match keywords in the magazine filename or Telegram post caption",
     )
     parser.add_argument(
         "--batch-delay",
@@ -741,6 +1018,7 @@ async def main(argv=None):
 
     max_age_days = resolve_max_age_days(args.max_age_days)
     logger.info("Using magazine max age of %s days.", max_age_days)
+    logger.info("Matching keywords in the magazine %s field.", args.search_field)
 
     searcher = MagazineSearcher(
         int(api_id),
@@ -748,6 +1026,7 @@ async def main(argv=None):
         batch_size=args.batch_size,
         batch_delay=args.batch_delay,
         keyword_only=args.keyword_only,
+        search_field=args.search_field,
         openai_client=openai_client,
         openai_model=openai_model,
     )
@@ -758,7 +1037,7 @@ async def main(argv=None):
             limit=args.limit, max_age_days=max_age_days
         )
         results = await searcher.evaluate_candidates(candidates, args.keywords)
-        save_outputs(results, args.keywords)
+        save_outputs(results, args.keywords, args.search_field)
         logger.info("Done! Results saved to %s", OUTPUT_DIR)
     finally:
         await searcher.stop()

@@ -109,8 +109,8 @@ class TOIFinderGUI:
         # --- Sidebar Frame ---
         self.sidebar_frame = ctk.CTkFrame(self.root, width=200, corner_radius=0)
         self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
-        # Row 8 will be the spacer
-        self.sidebar_frame.grid_rowconfigure(8, weight=1)
+        # Row 10 will be the spacer
+        self.sidebar_frame.grid_rowconfigure(10, weight=1)
 
         # How long to wait between auto-repeat attempts (seconds).
         self.loop_interval = 60.0
@@ -148,10 +148,20 @@ class TOIFinderGUI:
         self.ai_entry.bind("<Key>", self.auto_switch_to_magazine)
         self.ai_entry.bind("<Button-1>", self.auto_switch_to_magazine)
 
+        self.magazine_field_label = ctk.CTkLabel(
+            self.sidebar_frame, text="Match keywords in:", anchor="w"
+        )
+        self.magazine_field_label.grid(row=5, column=0, padx=20, pady=(5, 0))
+        self.magazine_field_menu = ctk.CTkOptionMenu(
+            self.sidebar_frame,
+            values=["Magazine name", "Post content (caption)"],
+        )
+        self.magazine_field_menu.grid(row=6, column=0, padx=20, pady=(5, 10))
+
         self.search_button = ctk.CTkButton(
             self.sidebar_frame, text="Start Search", command=self.start_search
         )
-        self.search_button.grid(row=5, column=0, padx=20, pady=10)
+        self.search_button.grid(row=7, column=0, padx=20, pady=10)
 
         self.stop_btn = ctk.CTkButton(
             self.sidebar_frame,
@@ -162,7 +172,7 @@ class TOIFinderGUI:
             text_color=("gray10", "#DCE4EE"),
             state="disabled",
         )
-        self.stop_btn.grid(row=6, column=0, padx=20, pady=10)
+        self.stop_btn.grid(row=8, column=0, padx=20, pady=10)
 
         self.loop_var = tk.BooleanVar(value=False)
         self.loop_checkbox = ctk.CTkCheckBox(
@@ -170,18 +180,18 @@ class TOIFinderGUI:
             text="Auto-repeat every 1 min\nuntil found 🔊",
             variable=self.loop_var,
         )
-        self.loop_checkbox.grid(row=7, column=0, padx=20, pady=(0, 10))
+        self.loop_checkbox.grid(row=9, column=0, padx=20, pady=(0, 10))
 
         self.appearance_mode_label = ctk.CTkLabel(
             self.sidebar_frame, text="Appearance Mode:", anchor="w"
         )
-        self.appearance_mode_label.grid(row=9, column=0, padx=20, pady=(10, 0))
+        self.appearance_mode_label.grid(row=11, column=0, padx=20, pady=(10, 0))
         self.appearance_mode_optionemenu = ctk.CTkOptionMenu(
             self.sidebar_frame,
             values=["Dark", "Light", "System"],
             command=self.change_appearance_mode_event,
         )
-        self.appearance_mode_optionemenu.grid(row=10, column=0, padx=20, pady=(10, 10))
+        self.appearance_mode_optionemenu.grid(row=12, column=0, padx=20, pady=(10, 10))
 
         self.account_button = ctk.CTkButton(
             self.sidebar_frame,
@@ -191,7 +201,7 @@ class TOIFinderGUI:
             text_color=("gray10", "#DCE4EE"),
             command=self.open_account_menu,
         )
-        self.account_button.grid(row=11, column=0, padx=20, pady=(0, 20))
+        self.account_button.grid(row=13, column=0, padx=20, pady=(0, 20))
 
         # --- Main Content Frame ---
         self.main_frame = ctk.CTkFrame(
@@ -601,6 +611,12 @@ class TOIFinderGUI:
                 keywords = self.ai_entry.get().strip()
                 if keywords:
                     worker_args.extend(["--keywords", keywords])
+                    search_field = (
+                        "name"
+                        if self.magazine_field_menu.get() == "Magazine name"
+                        else "content"
+                    )
+                    worker_args.extend(["--search-field", search_field])
                 else:
                     self.root.after(
                         0,

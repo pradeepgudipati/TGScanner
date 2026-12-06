@@ -46,9 +46,13 @@ A powerful Telegram scanning tool that finds newspapers (TOI/DC) and magazines u
 
    > If you launch the packaged `TelegramTOI.exe` (including via a desktop
    > shortcut), config is loaded in this order:
-   > 1) `.env` next to `TelegramTOI.exe`,
-   > 2) bundled `.env` inside the app build,
-   > 3) bundled `.env.sample` defaults.
+   > 1) `.env` in the app's user config folder (`%APPDATA%\TelegramTOI` on
+   >    Windows — see [Config location for the packaged app](#config-location-for-the-packaged-app)),
+   > 2) `.env` next to `TelegramTOI.exe` (portable installs),
+   > 3) the `.env` bundled into the app when it was built,
+   > 4) bundled `.env.sample` defaults.
+   >
+   > The packaged app never reads the repo `.env` of a source checkout.
 
 ## Running the App
 
@@ -119,8 +123,42 @@ uv run pyinstaller TelegramTOI.spec
 
 This avoids requiring a separate external config path on first run.
 
+### Changed the model/provider in `.env` but the app still uses the old one
+
+The source checkout and the packaged app read **different** files:
+
+| How you launch | Which `.env` is used |
+| --- | --- |
+| `uv run toi_gui.py` / `launch_toi_gui.bat` | `<repo>\.env` |
+| `TelegramTOI.exe` (desktop shortcut) | `%APPDATA%\TelegramTOI\.env`, then `.env` next to the exe, then the copy bundled at build time |
+
+There is no in-app editor for `OPENAI_MODEL` / `OPENAI_BASE_URL` (the sign-in
+screen only writes `TG_API_ID` / `TG_API_HASH`), so edit the file that matches the
+way you start the app — or copy the repo file over the packaged one:
+
+```powershell
+Copy-Item .env "$env:APPDATA\TelegramTOI\.env" -Force
+```
+
+The `.env` inside `dist/TelegramTOI/_internal/` is a build-time snapshot, so it
+keeps serving the old model until you rebuild. Close any running
+`TelegramTOI.exe` before rebuilding:
+
+```powershell
+uv run pyinstaller TelegramTOI.spec
+```
+
+For quick testing of new code/config, launch from source instead — it always
+picks up the repo `.env`:
+
+```powershell
+.\launch_toi_gui.bat
+```
+
 ## How to use Magazine Search
 1. Type keywords (e.g., 'National Geographic' or 'finance') in the **Keywords / AI Query** field.
 2. The search mode will automatically switch to **Magazine Search**.
-3. Click **Start Search** (AI connectivity is validated first; Telegram channels are scanned only after it succeeds).
-4. Click on any result in the sidebar to copy the link and open it in Telegram.
+3. Choose whether keywords should match the **Magazine name** or **Post content (caption)**. The content option searches Telegram captions; it does not download or read magazine files.
+4. Click **Start Search** (AI connectivity is validated first; Telegram channels are scanned only after it succeeds).
+5. AI-shortlisted publications are checked against DuckDuckGo's public knowledge API. Newspapers and titles that DuckDuckGo cannot verify as magazines are excluded; verified magazine descriptions are checked against the keywords before a result is shown.
+6. Click on any result in the sidebar to copy the link and open it in Telegram.
