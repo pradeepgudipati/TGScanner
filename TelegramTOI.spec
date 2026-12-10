@@ -7,7 +7,7 @@ import sys
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files
 
 FAST_BUILD = os.getenv("TELEGRAMTOI_FAST_BUILD", "").strip().lower() in {
     "1",
@@ -32,7 +32,12 @@ if Path(".env").exists():
 datas += collect_data_files("customtkinter")
 datas += collect_data_files("langdetect")
 
-hiddenimports = collect_submodules("telethon")
+# No hidden imports for telethon: static analysis already pulls in all of
+# its submodules except telethon.sync, which this app never imports (it uses
+# the async TelegramClient API only). collect_submodules("telethon") added
+# nothing but ~10s of Analysis time. Verified by PYZ module diff + smoke
+# tests (worker --help, a real TOI scan, GUI launch) on the frozen build.
+hiddenimports = []
 
 a = Analysis(
     ["toi_gui.py"],
