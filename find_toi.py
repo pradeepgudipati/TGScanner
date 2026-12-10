@@ -454,7 +454,10 @@ async def find_matching_files(
         logger.info("Disconnecting from Telegram...")
         await client.disconnect()
 
-    return 2
+    # Reached only after a scan exception above (found/no-match return
+    # inside the try). Exit 1 = error, so the GUI stops auto-repeat and
+    # api_server reports a failure instead of "no matches".
+    return 1
 
 
 def parse_args(argv=None):

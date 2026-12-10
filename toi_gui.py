@@ -79,6 +79,22 @@ def build_worker_command(worker: str, args: list[str]) -> tuple[list[str], Path]
     return (["uv", "run", str(root / script), *args], root)
 
 
+# Worker exit codes (find_toi.py): 0 = matches found, 2 = scan succeeded
+# but no matches, 1 = config/scan error. The magazine worker returns 0 even
+# when it finds nothing, so "no [MATCH] line" also means no match there.
+def classify_attempt(found: bool, returncode: int) -> str:
+    """Classify one search attempt as ``found``, ``no_match``, or ``error``.
+
+    Only ``error`` (a real worker failure, e.g. exit 1 for bad AI config)
+    stops auto-repeat; ``no_match`` is exactly what auto-repeat retries on.
+    """
+    if found:
+        return "found"
+    if returncode == 0 or returncode == 2:
+        return "no_match"
+    return "error"
+
+
 def run_worker(worker: str, argv: list[str]) -> int:
     """Entry point for a ``--worker`` subprocess inside a frozen build."""
     if worker == "toi":
@@ -663,7 +679,9 @@ class TOIFinderGUI:
                 if self.stop_search_flag or generation != self._search_generation:
                     break
 
-                if found:
+                outcome = classify_attempt(found, returncode)
+
+                if outcome == "found":
                     self.root.after(
                         0, self.append_output, "✅ File found — search complete!"
                     )
@@ -671,9 +689,11 @@ class TOIFinderGUI:
                     self.root.after(0, self._notify_found)
                     break
 
-                if returncode:
+                if outcome == "error":
                     # The worker failed (bad AI config, server down, ...) rather
                     # than simply finding nothing; surface it and stop looping.
+                    # Exit code 2 from the TOI worker means "no matches found",
+                    # which auto-repeat must retry on, not fail on.
                     self.root.after(
                         0,
                         self.append_output,
