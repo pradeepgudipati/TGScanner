@@ -93,6 +93,15 @@ This produces a larger app bundle, but build time is usually much faster.
 Fast builds also output to `dist/TelegramTOI-fast/` so they don’t clash with a
 running `dist/TelegramTOI/` app instance.
 
+To skip only the UPX compression step while keeping the normal output folder
+(so an existing desktop shortcut to `dist/TelegramTOI/TelegramTOI.exe` keeps
+working), set `TELEGRAMTOI_NO_UPX=1` instead:
+
+```powershell
+$env:TELEGRAMTOI_NO_UPX=1
+uv run pyinstaller -y .\TelegramTOI.spec
+```
+
 If you build the normal release target (`dist/TelegramTOI/`), close any running
 `TelegramTOI.exe` first to avoid Windows file-lock errors on log/session files.
 

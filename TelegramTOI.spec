@@ -15,7 +15,15 @@ FAST_BUILD = os.getenv("TELEGRAMTOI_FAST_BUILD", "").strip().lower() in {
     "yes",
     "on",
 }
-USE_UPX = not FAST_BUILD
+# TELEGRAMTOI_NO_UPX=1 skips UPX compression without renaming the output,
+# so local rebuilds stay in dist/TelegramTOI/ (desktop shortcut unaffected).
+NO_UPX = os.getenv("TELEGRAMTOI_NO_UPX", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+USE_UPX = not FAST_BUILD and not NO_UPX
 APP_BUILD_NAME = "TelegramTOI-fast" if FAST_BUILD else "TelegramTOI"
 
 datas = [(".env.sample", ".")]
