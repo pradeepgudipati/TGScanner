@@ -102,6 +102,14 @@ $env:TELEGRAMTOI_NO_UPX=1
 uv run pyinstaller -y .\TelegramTOI.spec
 ```
 
+On Windows, Defender real-time scanning of `.venv\`, `build\` and `dist\` can
+dominate build time. Add exclusions for those folders (one-time, needs admin;
+the script re-launches itself through UAC):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\add_defender_exclusions.ps1
+```
+
 If you build the normal release target (`dist/TelegramTOI/`), close any running
 `TelegramTOI.exe` first to avoid Windows file-lock errors on log/session files.
 
