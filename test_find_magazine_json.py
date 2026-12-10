@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -12,7 +13,9 @@ from find_magazine import (
     _is_context_overflow_error,
     completion_token_budget,
     fetch_duckduckgo_publication_info,
+    fetch_wikipedia_publication_info,
     publication_lookup_name,
+    publication_name_candidates,
     publication_type,
 )
 
@@ -77,6 +80,27 @@ class PublicationVerificationTests(unittest.TestCase):
             "HT ● Uttrakhand",
         )
 
+    def test_keeps_publication_names_that_merely_start_with_issue_words(self) -> None:
+        # "No"/"Issue" style words are part of real titles and must survive.
+        self.assertEqual(publication_lookup_name("Nova Magazine.pdf"), "Nova Magazine")
+        self.assertEqual(publication_lookup_name("No Limits.pdf"), "No Limits")
+        self.assertEqual(publication_lookup_name("PC Pro Issue 45 2026.pdf"), "PC Pro")
+        self.assertEqual(
+            publication_lookup_name("Forbes India Vol 3 2026.pdf"), "Forbes India"
+        )
+
+    def test_name_candidates_strip_edition_qualifiers(self) -> None:
+        self.assertEqual(
+            publication_name_candidates(
+                "Electronics For You Express - November 2026.pdf"
+            ),
+            [
+                "Electronics For You Express",
+                "Electronics For You",
+                "Electronics For",
+            ],
+        )
+
     def test_detects_newspaper_and_magazine_evidence(self) -> None:
         self.assertEqual(
             publication_type(
@@ -110,6 +134,68 @@ class PublicationVerificationTests(unittest.TestCase):
         )
         self.assertEqual(publication_type({"entity": "", "abstract": ""}), "unknown")
 
+    def test_detects_magazine_from_wikipedia_shortdesc_and_categories(self) -> None:
+        self.assertEqual(
+            publication_type(
+                {
+                    "entity": "",
+                    "abstract": "Nova was a Brazilian women's magazine.",
+                    "shortdesc": "Brazilian women's magazine",
+                    "categories": ["Cosmopolitan (magazine)"],
+                }
+            ),
+            "magazine",
+        )
+        self.assertEqual(
+            publication_type(
+                {
+                    "entity": "",
+                    "abstract": "",
+                    "shortdesc": "Indian daily newspaper",
+                    "categories": [],
+                }
+            ),
+            "newspaper",
+        )
+
+    def test_wikipedia_metadata_is_reduced_to_publication_evidence(self) -> None:
+        payload = json.dumps(
+            {
+                "query": {
+                    "pages": {
+                        "12476263": {
+                            "pageid": 12476263,
+                            "title": "Electronics For You",
+                            "extract": (
+                                "Electronics For You magazine is India's first "
+                                "monthly publication."
+                            ),
+                            "pageprops": {
+                                "wikibase-shortdesc": "Indian technology magazine"
+                            },
+                            "categories": [
+                                {
+                                    "ns": 14,
+                                    "title": "Category:Magazines published in India stubs",
+                                }
+                            ],
+                        }
+                    }
+                }
+            }
+        ).encode("utf-8")
+        with patch(
+            "find_magazine.urllib.request.urlopen", return_value=MagicMock()
+        ) as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = payload
+            info = fetch_wikipedia_publication_info("Electronics For You")
+
+        self.assertEqual(info["heading"], "Electronics For You")
+        self.assertEqual(info["source"], "Wikipedia")
+        self.assertEqual(info["shortdesc"], "Indian technology magazine")
+        self.assertEqual(info["categories"], ["Magazines published in India stubs"])
+        self.assertEqual(publication_type(info), "magazine")
+
     def test_duckduckgo_metadata_is_reduced_to_publication_evidence(self) -> None:
         payload = (
             b'{"Heading":"Electronics For You","Entity":"magazine",'
@@ -128,6 +214,58 @@ class PublicationVerificationTests(unittest.TestCase):
         self.assertEqual(info["source"], "Wikipedia")
         self.assertEqual(info["details"], ["Categories: Technology magazine"])
         self.assertEqual(publication_type(info), "magazine")
+
+    def test_lookup_falls_back_to_shorter_names_and_wikipedia(self) -> None:
+        """An edition name must still resolve to its parent publication."""
+        searcher = object.__new__(MagazineSearcher)
+        searcher._publication_cache = {}
+
+        ddg_calls = []
+        wiki_calls = []
+
+        def fake_ddg(title):
+            ddg_calls.append(title)
+            # Only the exact "Express" name is unknown online.
+            return {"entity": "", "abstract": "", "details": []}
+
+        def fake_wiki(title):
+            wiki_calls.append(title)
+            if title == "Electronics For You":
+                return {
+                    "heading": "Electronics For You",
+                    "entity": "",
+                    "abstract": "India's first monthly publication.",
+                    "source": "Wikipedia",
+                    "details": [],
+                    "shortdesc": "Indian technology magazine",
+                    "categories": [],
+                }
+            return {
+                "heading": "",
+                "entity": "",
+                "abstract": "",
+                "source": "",
+                "details": [],
+                "shortdesc": "",
+                "categories": [],
+            }
+
+        with (
+            patch("find_magazine.fetch_duckduckgo_publication_info", fake_ddg),
+            patch("find_magazine.fetch_wikipedia_publication_info", fake_wiki),
+        ):
+            info = asyncio.run(
+                searcher._lookup_publication(
+                    publication_name_candidates(
+                        "Electronics For You Express - November 2026.pdf"
+                    )
+                )
+            )
+
+        self.assertEqual(publication_type(info), "magazine")
+        self.assertEqual(info["matched_name"], "Electronics For You")
+        self.assertIn("Electronics For You Express", ddg_calls)
+        self.assertIn("Electronics For You", wiki_calls)
 
     def test_keyword_only_filter_uses_only_selected_field_and_all_terms(self) -> None:
         searcher = object.__new__(MagazineSearcher)
